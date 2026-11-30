@@ -465,16 +465,66 @@ function rowKey(key, r) {
   if (key === 'inters') return _kh(r.a) + '\u0000' + _kh(r.b);
   return _kh(r.code) + '\u0000' + _kh(r.dx);
 }
-function migrateRows(key, arr) {
+// Gắn LẠI id gốc cho những dòng thật ra vẫn là dòng nạp sẵn. Quan trọng với cả hai lối:
+// mở bản lưu cũ, và nạp từ Excel. Không làm thì mỗi dòng nhập vào đều bị coi là dòng mới,
+// phải lưu nguyên văn — nhập lại cả danh mục là localStorage phình lên vài MB rồi vỡ.
+//
+// Khớp theo NỘI DUNG trước. Không trúng thì với bộ mã thử khớp theo MÃ, để dòng người dùng
+// sửa chữ (ví dụ thêm "(CTM,NS1)") thành SỬA ĐỔI chứ không thành mã trùng. Mã nào trong
+// bản gốc đã trùng nhau (PL3 có 201 mã như vậy) thì bỏ qua lối này: khớp nhầm còn tệ hơn
+// không khớp.
+function rekeyRows(key, list) {
   const seed = seedRows(key);
-  const byContent = new Map(seed.map(r => [rowKey(key, r), r]));
-  const used = new Set();
-  const out = (arr || []).map(r => {
-    const m = byContent.get(rowKey(key, r));
-    if (m && !used.has(m.id)) { used.add(m.id); return Object.assign({}, m, r, { id:m.id }); }
-    return r;
+  const laMa = !USER_KEYS.includes(key);
+  const theoND = new Map(), theoMa = new Map(), moHo = new Set();
+  for (const r of seed) {
+    const nd = rowKey(key, r);
+    if (!theoND.has(nd)) theoND.set(nd, r);
+    if (!laMa) continue;
+    const m = _kh(r.code);
+    if (theoMa.has(m)) moHo.add(m); else theoMa.set(m, r);
+  }
+  for (const m of moHo) theoMa.delete(m);
+
+  const dung = new Set(list.map(r => r.id));        // id đang có, để không gắn trùng
+  const out = list.map(r => {
+    const g = theoND.get(rowKey(key, r)) || (laMa ? theoMa.get(_kh(r.code)) : null);
+    if (!g || dung.has(g.id)) return r;
+    dung.delete(r.id); dung.add(g.id);
+    return Object.assign({}, g, r, { id:g.id });
   });
-  return out.concat(seed.filter(r => !used.has(r.id)));
+  return { out, seed };
+}
+function migrateRows(key, arr) {
+  const { out, seed } = rekeyRows(key, arr || []);
+  const co = new Set(out.map(r => r.id));
+  return out.concat(seed.filter(r => !co.has(r.id)));
+}
+
+// Nạp Excel thì GỘP, đừng nối đuôi. Dòng nào đã có — cùng tên thuốc, hoặc cùng mã — thì
+// cập nhật đúng dòng đó. Nối đuôi như trước thì nạp lại chính file của mình là nhân đôi
+// danh mục, nhân đôi mã, và bản lưu phình lên tới mức trình duyệt từ chối lưu.
+function mergeImported(key, cu, moi) {
+  const laMa = !USER_KEYS.includes(key);
+  const theoND = new Map(), theoMa = new Map(), moHo = new Set();
+  for (const r of cu) {
+    const nd = rowKey(key, r);
+    if (!theoND.has(nd)) theoND.set(nd, r);
+    if (!laMa) continue;
+    const m = _kh(r.code);
+    if (!m) continue;
+    if (theoMa.has(m)) moHo.add(m); else theoMa.set(m, r);
+  }
+  for (const m of moHo) theoMa.delete(m);   // mã mơ hồ thì thà thêm mới còn hơn khớp nhầm
+
+  const sua = new Map(), them = [];
+  for (const r of moi) {
+    const g = theoND.get(rowKey(key, r)) || (laMa ? theoMa.get(_kh(r.code)) : null);
+    if (!g) { them.push(r); continue; }
+    sua.set(g.id, Object.assign({}, sua.get(g.id) || g, r, { id:g.id }));
+  }
+  return { list: them.concat(cu.map(r => sua.get(r.id) || r)),
+           themMoi: them.length, capNhat: sua.size };
 }
 
 // Dựng UD từ một gói dữ liệu đã lưu (lấy từ localStorage hay từ file dùng chung đều được).
@@ -1568,20 +1618,32 @@ function applyWorkbook(u8) {
         + (skipped.length ? '\n\nĐã bỏ qua sheet: ' + skipped.join(', ') : ''));
       return;
     }
+    // Gộp trước, hỏi sau — để nói được đúng bao nhiêu dòng thêm mới, bao nhiêu dòng cập nhật.
+    const canGop = [['drugs', 'drug', nd], ['circulars', 'circular', nc], ['inters', 'inter', ni]]
+      .concat(codeHits.map(x => [x.c.key, 'code_' + x.c.key, x.n]))
+      .filter(x => x[2]);
+    const gop = {};
+    let soMoi = 0, soCapNhat = 0;
+    for (const [key, fk] of canGop) {
+      const cu = USER_KEYS.includes(key) ? UD[key] : (UD.codes[key] || []);
+      const g = mergeImported(key, cu, found[fk] || []);
+      // Gắn lại id gốc cho dòng trùng với dữ liệu nạp sẵn: bản lưu chỉ còn ghi phần khác.
+      // Quan trọng nhất khi người dùng xoá sạch rồi nạp lại — id gốc lúc đó đang trống.
+      gop[key] = rekeyRows(key, g.list).out;
+      soMoi += g.themMoi; soCapNhat += g.capNhat;
+    }
     const msg = 'Đọc được ' + nd + ' thuốc, ' + nc + ' thông tư, ' + ni + ' cặp tương tác'
       + (codeHits.length ? ' và ' + codeHits.map(x => x.n + ' ' + x.c.tab).join(', ') : ' và 0 mã')
       + ' từ Excel.'
       + (skipped.length ? '\n(Bỏ qua sheet: ' + skipped.join(', ') + ')' : '')
-      + '\n\nOK = THÊM vào dữ liệu hiện có (' + UD.drugs.length + ' thuốc, ' + UD.circulars.length
-      + ' thông tư, ' + UD.inters.length + ' cặp tương tác).'
-      + '\nCancel = dừng, không thay đổi gì.';
+      + '\n\nOK = gộp vào dữ liệu hiện có:'
+      + '\n   • thêm mới ' + soMoi + ' dòng'
+      + '\n   • cập nhật ' + soCapNhat + ' dòng đã có (trùng tên hoặc trùng mã)'
+      + '\n\nCancel = dừng, không thay đổi gì.';
     if (!confirm(msg)) return;
-    if (nd) UD.drugs = found.drug.concat(UD.drugs);
-    if (nc) UD.circulars = found.circular.concat(UD.circulars);
-    if (ni) UD.inters = found.inter.concat(UD.inters);
-    codeHits.forEach(x => {
-      UD.codes[x.c.key] = found['code_' + x.c.key].concat(UD.codes[x.c.key] || []);
-    });
+    for (const [key] of canGop) {
+      if (USER_KEYS.includes(key)) UD[key] = gop[key]; else UD.codes[key] = gop[key];
+    }
     udSave(); renderMain();
   }
 }
