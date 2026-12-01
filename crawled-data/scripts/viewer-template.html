@@ -1569,16 +1569,27 @@ function kindOfSheet(name, headers) {
 }
 function rowsToItems(kind, rows) {
   const K = KIND[kind], out = [];
+  // Cột nào trùng NHÃN CHÍNH của một trường thì thuộc hẳn trường đó; nhãn cũ (alias) chỉ
+  // được nhận cột chưa ai giữ. Trước đây alias giành cả cột của trường khác: sheet ICD có
+  // cột "Ghi chú mã hóa" vừa là nhãn của `flags` vừa là alias của `status`, nên xuất Excel
+  // rồi nạp lại là 1111 dòng tự dưng bị coi như đã sửa — tốn 0,37 MB bản lưu mỗi lần.
+  const cot = new Set();
+  for (const row of rows) for (const h of Object.keys(row)) cot.add(h);
+  const chuNhan = new Map();                  // cột -> trường đang giữ nhãn chính
+  for (const f of K.fields) for (const h of cot) if (norm(h) === norm(f.label)) chuNhan.set(norm(h), f.k);
+  const nhan = {};                            // trường -> các cột được phép đọc
+  for (const f of K.fields) {
+    // Nhận cả nhãn chính lẫn nhãn cũ; nếu file có nhiều cột khớp thì nối lại.
+    const want = [f.label].concat(f.alias || []).map(norm);
+    nhan[f.k] = [...cot]
+      .filter(h => want.includes(norm(h)))
+      .filter(h => !chuNhan.has(norm(h)) || chuNhan.get(norm(h)) === f.k)
+      .sort((x, y) => want.indexOf(norm(x)) - want.indexOf(norm(y)));
+  }
   for (const row of rows) {
     const o = {};
     for (const f of K.fields) {
-      // Nhận cả nhãn chính lẫn nhãn cũ; nếu file có nhiều cột khớp thì nối lại.
-      const want = [f.label].concat(f.alias || []).map(norm);
-      const vals = Object.keys(row)
-        .filter(h => want.includes(norm(h)))
-        .sort((a, b) => want.indexOf(norm(a)) - want.indexOf(norm(b)))
-        .map(h => String(row[h] == null ? '' : row[h]).trim())
-        .filter(Boolean);
+      const vals = nhan[f.k].map(h => String(row[h] == null ? '' : row[h]).trim()).filter(Boolean);
       o[f.k] = [...new Set(vals)].join(' — ');
     }
     const ok = K.valid ? K.valid(o) : !!o.name;
@@ -2313,9 +2324,6 @@ function bkLines(rtf) {
   return rows.map(r => r.c);
 }
 
-const bkIcds = s => (String(s || '').toUpperCase().match(/[A-Z]\d{2}(?:\.\d+)?/g) || []);
-const bkGoc = c => String(c || '').toUpperCase().slice(0, 3);     // I10.9 -> I10
-
 function bkParse(rtf) {
   const rows = bkLines(rtf);
   if (!rows.length) return null;
@@ -2398,41 +2406,30 @@ function bkFind(ten) {
   return { drug:chon.d, lech: !chon.hop };
 }
 
-// Số lần dùng mỗi ngày, đọc từ ô "Liều dùng & độ tuổi" của Danh mục. Ô này là chữ tự do
-// nên đọc được thì tốt, không đọc được thì nói thẳng là không biết — KHÔNG đoán.
-function bkLieuNgay(dose) {
-  const t = deAccent(String(dose || '')).toLowerCase();
-  const lan = /(\d+(?:[.,]\d+)?)\s*lan\s*(?:\/|\s*moi\s*|\s*mot\s*)?\s*ngay/.exec(t);
-  const moiLan = /(\d+(?:[.,]\d+)?)\s*(?:vien|goi|ong|vien nang|v)\s*(?:\/|\s*moi\s*|\s*x\s*)?\s*lan/.exec(t);
-  const thangNgay = /ngay\s*(?:uong\s*)?(\d+(?:[.,]\d+)?)\s*(?:vien|goi|ong|lan)/.exec(t);
-  const so = x => parseFloat(String(x).replace(',', '.'));
-  if (lan) return so(lan[1]) * (moiLan ? so(moiLan[1]) : 1);
-  if (thangNgay) return so(thangNgay[1]);
-  return null;
+// ── Hai mục chỉ có trên bảng kê ───────────────────────────────────────────
+// Thuốc, tương tác, trùng hoạt chất, chống chỉ định đều đi chung luồng kiểm đơn
+// như khi dán ảnh (phần "Thuốc trong đơn" bên dưới). Ở đây chỉ kiểm hai thứ mà
+// ảnh đơn không có, còn bảng kê thì đọc được: giờ khám và mã đối tượng.
+// Trạng thái: 'ok' = đạt (✅), 'xau' = sai (❌), 'luu' = không đọc được (⚠️).
+
+// Thuốc chống lao: ưu tiên ô "Nhóm dược lý", nhưng ô đó hay bỏ trống nên dò thêm
+// hoạt chất hàng 1 của phác đồ lao. Danh sách ngắn và cố ý không gồm các kháng sinh
+// dùng chung cho bệnh khác (levofloxacin, amikacin…) để khỏi báo nhầm.
+const BK_LAO = ['isoniazid', 'rifampicin', 'rifampin', 'pyrazinamid', 'ethambutol',
+  'streptomycin', 'rifabutin', 'rifapentin', 'bedaquilin', 'delamanid'];
+function bkCoLao(items) {
+  return items.some(x => {
+    const t = deAccent([x.drug.cls, x.drug.ing, x.drug.name].join(' ')).toLowerCase();
+    return /\bchong lao\b|\bkhang lao\b/.test(t) || BK_LAO.some(h => t.includes(h));
+  });
 }
 
-// Danh mục bệnh được kê trên 30 ngày = Phụ lục VII của TT 26/2025/TT-BYT (252 bệnh, theo
-// mã ICD). Điều kiện gắn với CHẨN ĐOÁN, không gắn với thuốc. App không tự chế ra danh mục
-// pháp lý: lấy từ một mục ở tab Thông tư có tên chứa "Phụ lục VII" hoặc "26/2025", rồi
-// nhặt mã ICD trong phần nội dung.
-function bkTT30() {
-  const c = UD.circulars.filter(x => /ph[ụu]\s*l[ụu]c\s*vii|26\s*\/\s*2025/i.test(x.name || ''));
-  if (!c.length) return null;
-  const set = new Set();
-  for (const x of c) for (const m of bkIcds(x.body)) set.add(bkGoc(m));
-  return set.size ? set : null;
-}
-
-// ── 6 mục kiểm tra ────────────────────────────────────────────────────────
-// Trạng thái: 'ok' = đạt (✅), 'xau' = sai (❌), 'luu' = cần người đọc xác nhận (⚠️).
 function bkChecks(bk) {
   const ra = [];
-  const them = (nhan, tt, ct, chiTiet) => ra.push({ nhan, tt, ct, chiTiet:chiTiet || null });
+  const them = (nhan, tt, ct) => ra.push({ nhan, tt, ct });
   const items = S.rxItems.filter(x => x.drug);
-  const icdBK = [...new Set(bkIcds(bk.icdChinh).concat(bkIcds(bk.icdKem)))];
-  const gocBK = new Set(icdBK.map(bkGoc));
 
-  // 1. Thời gian khám ≥ 6 phút
+  // 1. Thời gian khám phải từ 6 phút trở lên
   if (!bk.batDau || !bk.ketThuc) {
     them('Thời gian khám', 'luu', 'Không đọc được giờ bắt đầu hoặc giờ kết thúc trên bảng kê.');
   } else {
@@ -2443,8 +2440,8 @@ function bkChecks(bk) {
       + (phut >= 6 ? ' (đạt mức tối thiểu 6 phút)' : ' — DƯỚI 6 phút'));
   }
 
-  // 2. Mã đối tượng đến KBCB — 1.2 thường, 7 khi có thuốc chống lao
-  const coLao = items.some(x => /\bchong lao\b/.test(deAccent(String(x.drug.cls || '')).toLowerCase()));
+  // 2. Mã đối tượng đến KBCB — 1.2 cho thuốc thông thường, 7 khi đơn có thuốc chống lao
+  const coLao = bkCoLao(items);
   const can = coLao ? '7' : '1.2';
   if (!bk.maDT) {
     them('Mã đối tượng đến KBCB', 'luu', 'Không đọc được mục (11) trên bảng kê.');
@@ -2454,95 +2451,6 @@ function bkChecks(bk) {
   } else {
     them('Mã đối tượng đến KBCB', 'xau', 'Bảng kê ghi ' + bk.maDT + ', theo đơn này phải là ' + can
       + (coLao ? ' (đơn có thuốc chống lao).' : ' (đơn chỉ có thuốc thông thường).'));
-  }
-
-  // 3. Thuốc trên bảng kê & số lượng
-  const thieu = bk.thuoc.filter(t => !t.drug);
-  const lech = bk.thuoc.filter(t => t.lech);
-  const ghi = t => (t.lech ? '≠ ' : t.drug ? '✓ ' : '? ') + t.ten + '  ·  ' + t.sl + ' ' + t.dvt
-    + (t.lech ? '   → Danh mục chỉ có: ' + t.drug.name + ' (KHÁC HÀM LƯỢNG)'
-       : t.drug ? '' : '   → không có trong Danh mục');
-  them('Thuốc trên bảng kê & SL', (thieu.length || lech.length) ? 'luu' : 'ok',
-    bk.thuoc.length + ' thuốc'
-    + (lech.length ? ' — ' + lech.length + ' thuốc chỉ tìm được loại KHÁC HÀM LƯỢNG trong Danh mục.' : '')
-    + (thieu.length ? ' — ' + thieu.length + ' thuốc KHÔNG có trong Danh mục.' : '')
-    + (!thieu.length && !lech.length ? ' — khớp đủ với Danh mục.' : ''),
-    bk.thuoc.map(ghi));
-
-  // 4. Đối chiếu ICD & Chỉ định
-  if (!icdBK.length) {
-    them('Đối chiếu ICD & Chỉ định', 'luu', 'Bảng kê không có mã ICD ở mục (13)/(15).');
-  } else {
-    const lech = [], chuaKhai = [];
-    for (const t of bk.thuoc) {
-      if (!t.drug) continue;
-      const ma = bkIcds(t.drug.icd);
-      if (!ma.length) { chuaKhai.push(t.drug.name); continue; }
-      if (!ma.some(m => gocBK.has(bkGoc(m)))) lech.push(t.drug.name + ' (ICD khuyến nghị: ' + ma.join(', ') + ')');
-    }
-    const ct = 'Chẩn đoán trên bảng kê: ' + icdBK.join(', ');
-    if (lech.length) them('Đối chiếu ICD & Chỉ định', 'xau',
-      ct + ' — ' + lech.length + ' thuốc không khớp chẩn đoán nào.', lech);
-    else if (chuaKhai.length) them('Đối chiếu ICD & Chỉ định', 'luu',
-      ct + ' — ' + chuaKhai.length + ' thuốc chưa khai ICD trong Danh mục nên chưa đối chiếu được.', chuaKhai);
-    else them('Đối chiếu ICD & Chỉ định', 'ok', ct + ' — mọi thuốc đều khớp ít nhất một chẩn đoán.');
-  }
-
-  // 5. Liều dùng, Chống chỉ định & Thận trọng
-  const inters = rxInteractions(), dupes = rxDupes();
-  const cam = inters.filter(t => t.rule.sev === 'Chống chỉ định');
-  const khuyet = items.filter(x => !String(x.drug.dose || '').trim()).map(x => x.drug.name);
-  const ds = [];
-  inters.forEach(t => ds.push('✕ ' + (t.rule.sev || 'chưa rõ mức') + ': ' + t.d1.name + ' + ' + t.d2.name
-    + (t.rule.effect ? ' — ' + t.rule.effect : '')));
-  dupes.forEach(d => ds.push('⚠ Trùng hoạt chất (' + d.shared.join(', ') + '): ' + d.a + ' + ' + d.b));
-  khuyet.forEach(n => ds.push('⚠ Chưa khai liều dùng trong Danh mục: ' + n));
-  items.forEach(x => {
-    if (String(x.drug.ci || '').trim()) ds.push('CCĐ — ' + x.drug.name + ': ' + x.drug.ci);
-    if (String(x.drug.caut || '').trim()) ds.push('Thận trọng — ' + x.drug.name + ': ' + x.drug.caut);
-  });
-  them('Liều dùng, CCĐ & Thận trọng',
-    cam.length ? 'xau' : (inters.length || dupes.length || khuyet.length ? 'luu' : 'ok'),
-    cam.length ? cam.length + ' cặp CHỐNG CHỈ ĐỊNH với nhau.'
-      : inters.length || dupes.length ? inters.length + ' tương tác, ' + dupes.length + ' cặp trùng hoạt chất — đọc kỹ phần dưới.'
-      : khuyet.length ? khuyet.length + ' thuốc chưa khai liều dùng trong Danh mục.'
-      : 'Không thấy tương tác hay trùng hoạt chất. Nội dung CCĐ/thận trọng vẫn phải tự đọc.',
-    ds.length ? ds : null);
-
-  // 6. Số ngày dùng ước tính & TT 26/2025
-  const tt30 = bkTT30();
-  const ngay = [], khongDoc = [];
-  for (const t of bk.thuoc) {
-    // Thuốc lệch hàm lượng thì KHÔNG được mượn liều của loại kia để tính ngày.
-    if (!t.drug || t.lech) { khongDoc.push(t.ten + (t.lech ? ' (lệch hàm lượng)' : '')); continue; }
-    const ln = bkLieuNgay(t.drug.dose);
-    if (!ln) { khongDoc.push(t.ten); continue; }
-    ngay.push({ ten:t.ten, n: Math.round(t.sl / ln * 10) / 10, ln });
-  }
-  const maxNgay = ngay.length ? Math.max.apply(null, ngay.map(x => x.n)) : 0;
-  const ds6 = ngay.map(x => x.ten + ': ' + x.n + ' ngày (' + x.ln + ' đơn vị/ngày)')
-    .concat(khongDoc.map(n => '⚠ Không đọc được liều từ Danh mục: ' + n));
-  if (!ngay.length) {
-    them('Số ngày dùng & TT 26/2025', 'luu',
-      'Chưa ước tính được ngày dùng: Danh mục chưa ghi liều theo dạng đọc được (ví dụ “1 viên x 2 lần/ngày”).', ds6);
-  } else if (khongDoc.length) {
-    them('Số ngày dùng & TT 26/2025', 'luu',
-      'Mới ước tính được ' + ngay.length + '/' + bk.thuoc.length + ' thuốc (dài nhất ' + maxNgay
-      + ' ngày). Còn ' + khongDoc.length + ' thuốc chưa tính được nên CHƯA kết luận được cả đơn.', ds6);
-  } else if (maxNgay <= 30) {
-    them('Số ngày dùng & TT 26/2025', 'ok',
-      'Dài nhất ' + maxNgay + ' ngày — trong mức 30 ngày của TT 26/2025.', ds6);
-  } else if (!tt30) {
-    them('Số ngày dùng & TT 26/2025', 'luu',
-      'Dài nhất ' + maxNgay + ' ngày, TRÊN 30 ngày. Chưa nạp Phụ lục VII của TT 26/2025 nên chưa'
-      + ' kết luận được. Vào tab Thông tư, thêm một mục có tên chứa “Phụ lục VII”, dán danh'
-      + ' mục bệnh mạn tính (kèm mã ICD) vào phần nội dung.', ds6);
-  } else {
-    const trung = icdBK.filter(m => tt30.has(bkGoc(m)));
-    them('Số ngày dùng & TT 26/2025', trung.length ? 'ok' : 'xau',
-      'Dài nhất ' + maxNgay + ' ngày, trên 30 ngày. '
-      + (trung.length ? 'Chẩn đoán ' + trung.join(', ') + ' có trong Phụ lục VII — được kê tới 90 ngày.'
-         : 'Không chẩn đoán nào trên bảng kê nằm trong Phụ lục VII — không được kê quá 30 ngày.'), ds6);
   }
   return ra;
 }
@@ -2567,8 +2475,10 @@ function bkNap(file) {
     });
     S.rxBK = bk;
     S.rxImg = null; S.rxText = ''; S.rxOcrState = '';
-    // Nạp thẳng vào danh sách đang kiểm, để phần tương tác / trùng hoạt chất dùng lại được.
-    S.rxItems = bk.thuoc.filter(t => t.drug).map(t => ({ id:uid(), drug:t.drug, sl:t.sl, dvt:t.dvt }));
+    // Nạp y như luồng quét ảnh: thuốc nào Danh mục không có thì vẫn vào danh sách dưới
+    // dạng tên thô, để cảnh báo "không có trong Danh mục" chạy giống hệt khi dán ảnh.
+    S.rxItems = bk.thuoc.map(t => ({ id:uid(), drug:t.drug || null, raw:t.ten,
+      sl:t.sl, dvt:t.dvt, lech:!!t.lech }));
     S.rxAck = '';
     renderMain();
   };
@@ -2608,7 +2518,8 @@ function renderRx(m) {
         el('div', {cls:'rxrow'}, el('div', {cls:'rxhead'},
           el('span', {cls:'grow'}, el('b', {}, 'Thuốc & số lượng'),
             el('div', {cls:'sub'}, bk.thuoc.map(t =>
-              (t.drug ? '✓ ' : '? ') + t.ten + ' — ' + t.sl + ' ' + t.dvt).join('\n') || '—')))))));
+              (t.lech ? '≠ ' : t.drug ? '✓ ' : '? ') + t.ten + ' — ' + t.sl + ' ' + t.dvt
+              + (t.lech ? '  (Danh mục chỉ có ' + t.drug.name + ')' : '')).join('\n') || '—')))))));
   } else if (!S.rxImg) {
     const drop = el('div', {cls:'drop', tabindex:'0',
       onclick:() => {
@@ -2622,8 +2533,8 @@ function renderRx(m) {
       el('div', {cls:'big'}, '📷'),
       el('div', {cls:'t'}, 'Dán ảnh bằng Ctrl+V (⌘V)'),
       el('div', {cls:'s'}, 'hoặc bấm để chọn file, hoặc kéo–thả vào đây'),
-      el('div', {cls:'s'}, '— nhận cả BẢNG KÊ CHI PHÍ KBCB dạng .rtf: đọc thẳng thuốc, số lượng, '
-        + 'giờ khám, mã đối tượng và mã ICD rồi tự kiểm 6 mục.'));
+      el('div', {cls:'s'}, '— nhận cả BẢNG KÊ CHI PHÍ KBCB dạng .rtf: tự đọc danh sách thuốc '
+        + 'rồi dò tương tác giống như đơn chụp ảnh, kèm kiểm giờ khám và mã đối tượng.'));
     left.appendChild(drop);
   } else {
     const img = el('img', {cls:'rximg' + (S.rxZoom ? ' z' : ''), src:S.rxImg, alt:'Ảnh đơn thuốc',
@@ -2716,13 +2627,12 @@ function renderRx(m) {
     const kq = bkChecks(S.rxBK);
     const dat = kq.filter(x => x.tt === 'ok').length;
     right.appendChild(el('div', {cls:'card'},
-      el('div', {cls:'hd'}, 'Kết quả kiểm tra bảng kê',
+      el('div', {cls:'hd'}, 'Kiểm tra hành chính trên bảng kê',
         el('span', {cls:'tag'}, dat + '/' + kq.length + ' đạt')),
       el('div', {cls:'bd'}, kq.map(x => el('div', {cls:'rxrow' + (x.tt === 'xau' ? ' miss' : '')},
         el('div', {cls:'rxhead'},
           el('span', {cls:'n'}, BK_ICON[x.tt]),
-          el('span', {cls:'grow'}, el('b', {}, x.nhan), el('div', {cls:'sub'}, x.ct))),
-        x.chiTiet ? el('div', {cls:'rxbody'}, x.chiTiet.join('\n')) : null)))));
+          el('span', {cls:'grow'}, el('b', {}, x.nhan), el('div', {cls:'sub'}, x.ct))))))));
   }
 
   if (S.rxItems.length) {
@@ -2741,6 +2651,12 @@ function renderRx(m) {
     if (miss.length) warns.appendChild(el('div', {cls:'warnbox miss'},
       el('b', {}, '⚠ ' + miss.length + ' thuốc không có trong Danh mục'),
       miss.map(x => x.raw).join(' · ') + ' — chưa đối chiếu được, cần tra tờ HDSD riêng.'));
+    const lech = S.rxItems.filter(x => x.lech && x.drug);
+    if (lech.length) warns.appendChild(el('div', {cls:'warnbox miss'},
+      el('b', {}, '⚠ ' + lech.length + ' thuốc chỉ khớp được loại KHÁC HÀM LƯỢNG'),
+      lech.map(x => x.raw + ' → Danh mục chỉ có ' + x.drug.name).join('\n')
+      + '\nKhác hàm lượng là khác thuốc: phần đối chiếu bên dưới chỉ đúng với hoạt chất, '
+      + 'còn liều thì phải tự xem lại.'));
     // bật hộp thoại khi tập tương tác thay đổi
     const sig = interSig(inters);
     if (inters.length && sig !== S.rxAck) { S.rxAck = sig; setTimeout(() => openInterAlert(inters), 0); }
@@ -2763,6 +2679,8 @@ function renderRx(m) {
             el('span', {cls:'grow'},
               el('div', {cls:'inm'}, d ? d.name : x.raw),
               el('div', {cls:'iing'}, (d ? (d.ing || '—') : 'không có trong Danh mục')
+                + (x.sl ? '   ·  SL ' + x.sl + ' ' + (x.dvt || '') : '')
+                + (x.lech ? '   ·  ⚠ bảng kê ghi "' + x.raw + '" — KHÁC HÀM LƯỢNG' : '')
                 + (x.auto ? (x.partial ? '   ·  ⚠ khớp PHẦN ĐẦU tên — kiểm lại' : '   ·  nhận từ ảnh') : ''))),
             el('span', {cls:'iact'},
               el('button', {cls:'btn danger sm', onclick:e => {
